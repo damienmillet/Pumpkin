@@ -1272,7 +1272,7 @@ mod tests {
                     uuid::Uuid::new_v4(),
                 ));
             }
-            world.tick(&server);
+            world.tick(&server).await?;
             let (entity_count, ticks_until_probe) = {
                 let schedule = world
                     .island_schedule
@@ -1325,7 +1325,7 @@ mod tests {
 
             assert!(!charge.get_entity().is_removed());
             let world_thread = thread::current().id();
-            world.tick(&server);
+            world.tick(&server).await?;
 
             assert_eq!(owner.get_entity().tick_count.load(Relaxed), 0);
             assert!(
