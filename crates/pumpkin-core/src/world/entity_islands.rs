@@ -1146,12 +1146,12 @@ impl Query {
     }
 }
 
-struct DisjointSets {
+pub(super) struct DisjointSets {
     parent: Vec<usize>,
 }
 
 impl DisjointSets {
-    fn new(len: usize) -> Self {
+    pub(super) fn new(len: usize) -> Self {
         Self {
             parent: (0..len).collect(),
         }
@@ -1166,7 +1166,7 @@ impl DisjointSets {
         self.parent.len() - 1
     }
 
-    fn find(&mut self, mut index: usize) -> usize {
+    pub(super) fn find(&mut self, mut index: usize) -> usize {
         while self.parent[index] != index {
             self.parent[index] = self.parent[self.parent[index]];
             index = self.parent[index];
@@ -1174,7 +1174,7 @@ impl DisjointSets {
         index
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub(super) fn union(&mut self, a: usize, b: usize) {
         let a = self.find(a);
         let b = self.find(b);
         if a != b {

@@ -3,7 +3,7 @@
 use super::World;
 use crate::block::{OnScheduledTickArgs, RandomTickArgs};
 use pumpkin_data::Block;
-use pumpkin_util::math::position::BlockPos;
+use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_world::level::{RandomTickSample, TickData};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
@@ -85,6 +85,13 @@ pub(super) enum ChunkTick {
 }
 
 impl ChunkTick {
+    const fn chunk(&self) -> Vector2<i32> {
+        match self {
+            Self::Block(pos, _) | Self::Fluid(pos) => pos.chunk_position(),
+            Self::Random(tick) => tick.position.chunk_position(),
+        }
+    }
+
     pub(super) fn apply_batch(world: &Arc<World>, ticks: impl Iterator<Item = Self> + Clone) {
         // Block ticks precede fluid and random ticks. A repeater can ask
         // whether another block is still due while its own callback runs.
@@ -164,5 +171,73 @@ impl ChunkTick {
             .map(|tick| Self::Fluid(tick.position));
         let random = data.random_ticks.iter().copied().map(Self::Random);
         blocks.chain(fluids).chain(random)
+    }
+}
+
+use super::TickingChunks;
+use pumpkin_world::region::DeferredRegions;
+impl World {
+    pub(super) fn ticking_chunks(&self, deferred: &DeferredRegions) -> TickingChunks {
+        TickingChunks {
+            area: self
+                .active_chunks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            deferred: (!deferred.is_empty()).then(|| Arc::new(deferred.clone())),
+        }
+    }
+}
+
+impl World {
+    /// Runs chunk callbacks in the order supplied by the level. In regional mode,
+    /// each region takes its lock once for all three lists.
+    pub(super) async fn apply_chunk_ticks(
+        self: &Arc<Self>,
+        ticks: TickData,
+    ) -> Result<(), super::region::RegionAccessError> {
+        if self
+            .server
+            .upgrade()
+            .is_some_and(|server| server.advanced_config.world.region_tick_scheduler)
+        {
+            return self
+                .run_chunk_tick_batches(
+                    ChunkTick::iter(&ticks),
+                    ChunkTick::chunk,
+                    |world, batch| {
+                        ChunkTick::apply_batch(world, batch.iter().copied());
+                    },
+                )
+                .await;
+        }
+
+        // Outside regional mode all scheduled blocks share one priority order,
+        // even when two entries are in distant chunks.
+        if !ticks.block_ticks.is_empty() {
+            self.run_simulation(move |world| {
+                ChunkTick::apply_batch(
+                    &world,
+                    ticks
+                        .block_ticks
+                        .iter()
+                        .map(|tick| ChunkTick::Block(tick.position, tick.value)),
+                );
+            })
+            .await?;
+        }
+        let fluids = ticks
+            .fluid_ticks
+            .into_iter()
+            .map(|tick| ChunkTick::Fluid(tick.position));
+        let random = ticks.random_ticks.into_iter().map(ChunkTick::Random);
+        self.run_chunk_tick_batches(fluids, ChunkTick::chunk, |world, batch| {
+            ChunkTick::apply_batch(world, batch.iter().copied());
+        })
+        .await?;
+        self.run_chunk_tick_batches(random, ChunkTick::chunk, |world, batch| {
+            ChunkTick::apply_batch(world, batch.iter().copied());
+        })
+        .await
     }
 }
