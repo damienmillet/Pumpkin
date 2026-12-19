@@ -2,6 +2,7 @@ use arc_swap::ArcSwap;
 use futures::{FutureExt, future::join_all};
 use loader::{HashedPluginData, LoaderError, PluginLoader, native::NativePluginLoader};
 use pumpkin_config::PluginsConfig;
+use pumpkin_scheduler::RegionContext;
 use std::{
     any::Any,
     borrow::Cow,
@@ -2491,12 +2492,21 @@ impl PluginManager {
     }
 
     fn block_on_dispatch(server: &Arc<Server>, dispatch: Pin<&mut dyn Future<Output = ()>>) {
-        let dispatch = || server.runtime.block_on(dispatch);
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(dispatch);
-        } else {
-            dispatch();
-        }
+        let region = RegionContext::current();
+        let dispatch = || {
+            RegionContext::with_optional(None, || {
+                server
+                    .runtime
+                    .block_on(RegionContext::scope_optional(region, dispatch));
+            });
+        };
+        RegionContext::suspend_execution(|| {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::block_in_place(dispatch);
+            } else {
+                dispatch();
+            }
+        });
     }
 
     #[expect(clippy::result_unit_err)]
