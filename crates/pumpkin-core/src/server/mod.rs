@@ -5,7 +5,9 @@
 //! It then starts the world ticks together so a world waiting for a region
 //! can let another world make progress.
 //!
-//! While the game is frozen, the server still processes player input and sends updates.
+//! Freezing the game stops ordinary world simulation. Players still need
+//! to send input and receive updates, so the server waits for outstanding
+//! regional turns to finish before processing players on their own.
 
 use crate::block::registry::BlockRegistry;
 use crate::command::commands::default_dispatcher;
@@ -141,7 +143,10 @@ impl Drop for PacketFlushGuard {
 /// Holds the worlds and services belonging to one running server.
 ///
 /// Each dimension has its own [`World`]. The server supplies the runtime
-/// and worker pools shared by those worlds.
+/// and worker pools shared by those worlds. During normal gameplay,
+/// [`ticker::Ticker`] supplies the timing information
+/// the worlds use to decide which regions can tick. [`Self::tick`] lets a
+/// caller advance the server without imposing a regional deadline.
 #[repr(C)]
 pub struct Server {
     pub basic_config: BasicConfiguration,
@@ -979,7 +984,7 @@ impl Server {
         // A live unload can be requested from inside an arena callback. Leave
         // the world usable if the final snapshot cannot be taken yet.
         world_to_unload
-            .save_for_shutdown()
+            .save_for_unload()
             .await
             .map_err(|err| format!("Cannot unload world '{name}': {err}"))?;
         world_to_unload.close_storage().await;
@@ -1988,6 +1993,13 @@ impl Server {
     /// Returns an error if a tick or the final block update flush fails.
     // ASYNC: Waits for region locks and CPU jobs without occupying a tick worker.
     pub async fn tick(self: &Arc<Self>) -> Result<(), crate::world::region::RegionAccessError> {
+        self.tick_at(None).await
+    }
+
+    async fn tick_at(
+        self: &Arc<Self>,
+        time: Option<pumpkin_world::region::RegionTickTime>,
+    ) -> Result<(), crate::world::region::RegionAccessError> {
         if !self.tick_rate_manager.runs_game_elements() {
             self.sync_game_time();
             return self.tick_players_and_network().await;
@@ -1997,7 +2009,9 @@ impl Server {
             .simulation_executor
             .run_single_threaded(move || server.suspend_player_flushes())
             .await?;
-        let result = self.tick_worlds().await;
+        let result = self
+            .tick_worlds_at(time.filter(|_| !self.tick_rate_manager.is_frozen()))
+            .await;
         let worlds = self.worlds.load_full();
         let flushed = futures::future::join_all(worlds.iter().map(World::flush_tick_blocks)).await;
         // Resume every connection even when one world fails to flush.
@@ -2017,6 +2031,9 @@ impl Server {
 
     /// Processes players and pending updates while world simulation is frozen.
     ///
+    /// Waits for the last regional turns to finish so that a player cannot
+    /// tick here while still processing input from a previous tick.
+    ///
     /// # Errors
     ///
     /// Returns an error if a regional turn failed or the server cannot
@@ -2034,6 +2051,7 @@ impl Server {
                 suspended.suspend(player);
             }
             let result: Result<(), crate::world::region::RegionAccessError> = async {
+                world.finish_regional_ticks().await?;
                 world.maintain_regions().await?;
                 world.flush_tick_blocks().await?;
                 world.process_player_packets(self).await?;
@@ -2077,6 +2095,13 @@ impl Server {
     pub async fn tick_worlds(
         self: &Arc<Self>,
     ) -> Result<(), crate::world::region::RegionAccessError> {
+        self.tick_worlds_at(None).await
+    }
+
+    async fn tick_worlds_at(
+        self: &Arc<Self>,
+        time: Option<pumpkin_world::region::RegionTickTime>,
+    ) -> Result<(), crate::world::region::RegionAccessError> {
         let server = self.clone();
         self.simulation_executor
             .run(move || {
@@ -2098,7 +2123,8 @@ impl Server {
             })
             .await?;
         let worlds = self.worlds.load_full();
-        let results = futures::future::join_all(worlds.iter().map(|world| world.tick(self))).await;
+        let results =
+            futures::future::join_all(worlds.iter().map(|world| world.tick_at(self, time))).await;
         for (world, result) in worlds.iter().zip(results) {
             if let Err(error) = result
                 && !(world.regions().is_closed() && error.is_owner_unavailable())

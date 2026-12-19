@@ -22,8 +22,21 @@
 //! the active chunks. An entity can break or replace a block during its turn,
 //! so the world looks up the block entities at this point.
 //!
+//! # Completing a tick
+//!
+//! On a normal server tick, [regional] keeps track of work that can finish
+//! after the server moves on. A region that finishes late still has to run
+//! the remaining phases of its tick. It must not advance the world clock
+//! a second time.
+//!
+//! A caller that needs the whole tick to finish can use [`World::tick`].
+//! The world also waits for outstanding turns when a plugin needs to observe
+//! entity ticks in order.
+
 mod entity;
+mod regional;
 pub(super) use entity::EntityRegions;
+pub(super) use regional::RegionalTicks;
 
 use super::{
     TickingChunks, World, dragon_fight, entity_islands, order, pickup_body, tick_entity,
@@ -40,7 +53,7 @@ use pumpkin_util::{
     math::{position::BlockPos, vector2::Vector2},
 };
 use pumpkin_world::level::{RandomTickSample, TickData};
-use pumpkin_world::region::DeferredRegions;
+use pumpkin_world::region::{DeferredRegions, RegionTickTime};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering::Relaxed};
@@ -120,21 +133,6 @@ enum ChunkTick {
     Block(BlockPos, &'static Block),
     Fluid(BlockPos),
     Random(RandomTickSample),
-}
-
-impl ChunkTick {
-    pub(super) fn iter(data: &TickData) -> impl Iterator<Item = Self> + Clone {
-        let blocks = data
-            .block_ticks
-            .iter()
-            .map(|tick| Self::Block(tick.position, tick.value));
-        let fluids = data
-            .fluid_ticks
-            .iter()
-            .map(|tick| Self::Fluid(tick.position));
-        let random = data.random_ticks.iter().copied().map(Self::Random);
-        blocks.chain(fluids).chain(random)
-    }
 }
 
 impl ChunkTick {
@@ -343,36 +341,95 @@ impl World {
         .await
     }
 
+    // ASYNC: Frozen player ticks must not overlap the last running gameplay tick.
+    pub(crate) async fn finish_regional_ticks(
+        &self,
+    ) -> Result<(), super::region::RegionAccessError> {
+        self.regional_ticks.lock().await.reap(true).await
+    }
+
     /// Runs one world tick to completion.
+    ///
+    /// This waits for outstanding regional work before starting the tick.
+    /// Use it for a manual tick or a sprint, where the next tick can start
+    /// as soon as this call returns.
     ///
     /// # Errors
     ///
-    /// Returns an error if the scheduler cannot run a phase of the tick.
+    /// Returns an error if the scheduler cannot run a phase or if a previous
+    /// regional task failed.
     // ASYNC: Waits for region locks and CPU results between gameplay phases.
     pub async fn tick(
         self: &Arc<Self>,
         server: &Arc<Server>,
     ) -> Result<(), super::region::RegionAccessError> {
+        self.tick_at(server, None).await
+    }
+
+    // ASYNC: Wait for eligible regions to finish or reach the server tick deadline.
+    pub(crate) async fn tick_at(
+        self: &Arc<Self>,
+        server: &Arc<Server>,
+        time: Option<RegionTickTime>,
+    ) -> Result<(), super::region::RegionAccessError> {
         if self.regions().is_closed() {
             return Ok(());
         }
         let start = std::time::Instant::now();
-        self.maintain_regions().await?;
-        let deferred = DeferredRegions::default();
+        let mut ticks = self.regional_ticks.lock().await;
+        if ticks.closed {
+            return Ok(());
+        }
+        let time = time.filter(|_| server.advanced_config.world.region_tick_scheduler);
+        let independent =
+            time.filter(|_| !entity_islands::plugins_observe_entity_ticks(&server.plugin_manager));
+        ticks.reap(independent.is_none()).await?;
+        if independent.is_some() {
+            self.try_maintain_regions()?;
+        } else {
+            self.maintain_regions().await?;
+        }
+        let mut deferred = if let Some(time) = time {
+            self.regions()
+                .begin_tick_except(time, &ticks.running(self))
+                .await
+        } else {
+            DeferredRegions::default()
+        };
+        ticks.defer_pending_players(&mut deferred);
         if self.has_pending_block_updates() {
             self.flush_tick_blocks_except(&deferred).await?;
             self.scan_tick_pois(&deferred).await?;
         }
         let t_packets = std::time::Instant::now();
-        self.process_packets_except(server, &deferred).await?;
+        let packets = if let Some(time) = independent {
+            self.tick_player_groups(server, &mut ticks, &mut deferred, time, true)
+                .await?
+        } else {
+            self.process_packets_except(server, &deferred).await?;
+            None
+        };
         let packet_elapsed = t_packets.elapsed();
-        self.tick_world_environment(&deferred).await?;
+        self.tick_world_environment(&deferred, independent.map(|_| &mut *ticks))
+            .await?;
         let level = self.level.clone();
         if !level.light_engine.queues_empty() {
             server
                 .simulation_executor
                 .run_single_threaded(move || level.light_engine.drain_queued(&level))
                 .await?;
+        }
+        if let Some(ready) = packets {
+            let _ = ready.send(super::spawn_persistent(self));
+        }
+        if let Some(time) = independent {
+            self.tick_regions(server, &mut ticks, &mut deferred, time)
+                .await?;
+            self.finish_world_tick().await?;
+            if ticks.is_idle() {
+                self.try_maintain_regions()?;
+            }
+            return Ok(());
         }
         let t_chunks = std::time::Instant::now();
         self.tick_ready_chunks(&deferred).await?;
@@ -645,6 +702,7 @@ impl World {
     async fn tick_world_environment(
         self: &Arc<Self>,
         deferred: &DeferredRegions,
+        independent: Option<&mut RegionalTicks>,
     ) -> Result<(), super::region::RegionAccessError> {
         enum EnvironmentTick {
             Activate(super::ActiveChunkChanges),
@@ -672,8 +730,12 @@ impl World {
                     .await?
             }
         };
-        if matches!(update, EnvironmentUpdate::Complete) {
-            return Ok(());
+        match (&update, independent) {
+            (EnvironmentUpdate::Complete, _) => return Ok(()),
+            (EnvironmentUpdate::TickRaids, Some(ticks)) => {
+                return ticks.tick_raids(self).await;
+            }
+            _ => {}
         }
         self.run_shared_gameplay(move |world| {
             let _scope = ChunkTickScope::enter(&world, FxHashSet::default());
@@ -1688,6 +1750,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_region_keeps_its_scheduled_ticks_while_another_advances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pumpkin_data::Block;
+        use pumpkin_util::math::position::BlockPos;
+        use pumpkin_world::{region::RegionTickTime, tick::TickPriority};
+        use std::time::{Duration, Instant};
+
+        let folder = tempfile::tempdir()?;
+        let server = test_support::regional_server(&folder).await?;
+        let world = server.get_world_from_dimension(&Dimension::OVERWORLD);
+        let chunks = [Vector2::new(0, 0), Vector2::new(256, 0)];
+        world.level_info.rcu(|info| {
+            let mut info = (**info).clone();
+            info.game_rules.spawn_mobs = false;
+            info.game_rules.advance_weather = false;
+            info
+        });
+        let cows = chunks.map(|chunk| {
+            let data = ChunkData::empty_sync(chunk.x, chunk.y);
+            data.set_block_absolute_y(4, 64, 4, Block::DIRT_PATH.default_state.id);
+            world.level.chunk_listener.process_new_chunk(chunk, &data);
+            world.level.loaded_chunks.insert(chunk, data);
+            let cow = CowEntity::new(Entity::new(
+                world.clone(),
+                Vector3::new(f64::from(chunk.x * 16 + 8), 64.0, 8.0),
+                &EntityType::COW,
+            ));
+            assert!(world.add_entity_silent(cow.clone()));
+            cow
+        });
+        world.forced_chunks.lock().unwrap().extend(chunks);
+        world.level.maintain_regions_for(chunks).await?;
+        for chunk in chunks {
+            let data = world.level.get_entity_chunk(chunk).await;
+            world.activate_entity_chunk(&data);
+        }
+        let positions = chunks.map(|chunk| BlockPos::new(chunk.x * 16 + 4, 64, 4));
+        for pos in positions {
+            world.schedule_block_tick(&Block::DIRT_PATH, pos, 0, TickPriority::Normal);
+            world.queue_block_updates(&[(pos, Block::DIRT_PATH.default_state.id)]);
+        }
+        let route = world
+            .regions()
+            .region_at(chunks[0])
+            .ok_or("Missing region")?;
+        let held = world.regions().owner(route)?.begin(route).await?;
+        // This test controls which region is busy. Keep the simulated deadlines
+        // ahead of real time so a slow debug build doesn't also miss a tick.
+        let base = Instant::now() + Duration::from_secs(5);
+        let pulse = |index| {
+            let scheduled = base + Duration::from_millis(50 * index);
+            world.tick_at(
+                &server,
+                Some(RegionTickTime {
+                    scheduled,
+                    now: scheduled,
+                    interval: Duration::from_millis(50),
+                }),
+            )
+        };
+        for index in 0..3u64 {
+            tokio::time::timeout(Duration::from_secs(5), pulse(index)).await??;
+        }
+        assert_eq!(cows[0].get_entity().tick_count.load(Ordering::Relaxed), 0);
+        assert_eq!(cows[1].get_entity().tick_count.load(Ordering::Relaxed), 3);
+        assert_eq!(world.get_block(&positions[0]).id, Block::DIRT_PATH.id);
+        assert!(world.is_block_tick_scheduled(&positions[0], &Block::DIRT_PATH));
+        assert_eq!(world.get_block(&positions[1]).id, Block::DIRT.id);
+        assert_eq!(world.pending_poi_scans.len(), 1);
+        drop(held);
+        pulse(3).await?;
+        assert!(world.pending_poi_scans.is_empty());
+        assert_eq!(cows[0].get_entity().tick_count.load(Ordering::Relaxed), 1);
+        assert_eq!(cows[1].get_entity().tick_count.load(Ordering::Relaxed), 4);
+        assert_eq!(world.get_block(&positions[0]).id, Block::DIRT.id);
+        assert!(!world.is_block_tick_scheduled(&positions[0], &Block::DIRT_PATH));
+        server.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn block_updates_flush_before_events_in_inactive_chunks()
     -> Result<(), Box<dyn std::error::Error>> {
         use pumpkin_data::Block;
@@ -1769,14 +1912,14 @@ mod tests {
         world
             .regions()
             .defer_regions(&mut deferred, &std::iter::once(route).collect());
-        world.tick_world_environment(&deferred).await?;
+        world.tick_world_environment(&deferred, None).await?;
         assert_eq!(
             world.get_block_state_id(&pos.down()),
             Block::AIR.default_state.id
         );
 
         world
-            .tick_world_environment(&super::DeferredRegions::default())
+            .tick_world_environment(&super::DeferredRegions::default(), None)
             .await?;
         let falling = WaterLikeProperties { level: 8 }.to_state_id(&Block::WATER);
         assert_eq!(world.get_block_state_id(&pos.down()), falling);
@@ -1816,7 +1959,7 @@ mod tests {
         let active: super::TickingChunks = [near, missing].into_iter().collect();
         // Finish initial chunk activation and let the special spawners start their timers.
         world
-            .tick_world_environment(&super::DeferredRegions::default())
+            .tick_world_environment(&super::DeferredRegions::default(), None)
             .await?;
         world.tick_weather_and_spawning(active.clone(), 0).await?;
         let age = world.get_world_age();
@@ -1827,7 +1970,7 @@ mod tests {
         let held = unrelated.begin(unrelated.route()).await?;
         tokio::time::timeout(
             Duration::from_secs(5),
-            world.tick_world_environment(&super::DeferredRegions::default()),
+            world.tick_world_environment(&super::DeferredRegions::default(), None),
         )
         .await??;
         assert_eq!(world.get_world_age(), age + 1);

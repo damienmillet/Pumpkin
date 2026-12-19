@@ -760,6 +760,43 @@ impl World {
         Ok(RegionOwner::run_group_on(owners, &executor, move |_| Ok(guarded(world))).await?)
     }
 
+    /// Runs shared work only if the map and all its regions can be acquired now.
+    /// A busy region leaves the input with the caller for a later tick.
+    pub(super) fn try_shared_gameplay<T>(
+        self: &Arc<Self>,
+        input: T,
+        work: impl FnOnce(&Arc<Self>, T),
+    ) -> Result<Option<T>, SchedulerError> {
+        use futures::FutureExt;
+
+        let Some(_map) = self
+            .regions()
+            .lock_region_map()
+            .now_or_never()
+            .transpose()?
+        else {
+            return Ok(Some(input));
+        };
+        let owners = self.regions().owners();
+        if owners.is_empty() {
+            work(self, input);
+            return Ok(None);
+        }
+        let mut pending = Some(input);
+        let batch = &mut pending;
+        // The callback never suspends. A pending poll means we're still
+        // acquiring regions and no part of the batch has run.
+        RegionOwner::run_group(owners, |context| async move {
+            let _invocation = context.retain()?;
+            let input = batch.take().ok_or(SchedulerError::InactiveRegionContext)?;
+            context.execute(|| work(self, input));
+            Ok(())
+        })
+        .now_or_never()
+        .transpose()?;
+        Ok(pending)
+    }
+
     /// Runs CPU work on the simulation pool without acquiring any region locks.
     /// The caller must arrange access to any live world state the job needs.
     pub(crate) async fn run_simulation<T, F>(self: &Arc<Self>, work: F) -> Result<T, SchedulerError>
