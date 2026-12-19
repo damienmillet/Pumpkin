@@ -1124,6 +1124,7 @@ const fn from_wasm_bedrock_disconnect_reason(
     }
 }
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::Host for PluginHostState {
     fn get_world_players(
         &mut self,
@@ -1149,6 +1150,7 @@ use pumpkin_protocol::java::client::play::CSetContainerSlot;
 
 use crate::pumpkin::plugin::item_stack::ItemStack as WitHostItemStack;
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::HostPlayer for PluginHostState {
     fn get_inventory(
         &mut self,
@@ -1210,20 +1212,24 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         }
     }
 
+    #[owner_unchecked]
     fn as_entity(
         &mut self,
         player: Resource<Player>,
     ) -> wasmtime::Result<Resource<pumpkin::plugin::world::Entity>> {
-        self.add(self.get(&player)?.clone() as _)
+        self.add(self.get_unchecked(&player)?.clone() as _)
     }
 
+    // Login handlers can read the profile before the player joins a region.
+    #[owner_unchecked]
     fn get_id(&mut self, player: Resource<Player>) -> wasmtime::Result<Uuid> {
-        let player = self.get(&player)?;
+        let player = self.get_unchecked(&player)?;
         Ok(Uuid::to_wit(&player.gameprofile.id))
     }
 
+    #[owner_unchecked]
     fn get_name(&mut self, player: Resource<Player>) -> wasmtime::Result<String> {
-        let player = self.get(&player)?;
+        let player = self.get_unchecked(&player)?;
         Ok(player.gameprofile.name.clone())
     }
 
@@ -2292,6 +2298,7 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         let end = start + direction * max_distance;
         let world = player.living_entity.entity.world.load_full();
 
+        crate::world::check_trace(&world, start, end)?;
         let hit = world.ray_trace_block(start, end, include_fluids);
 
         Ok(hit.map(
@@ -2319,6 +2326,7 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         let world = player.living_entity.entity.world.load_full();
         let self_id = player.living_entity.entity.entity_id;
 
+        crate::world::check_trace(&world, start, end)?;
         let hits = world.ray_trace_entities(start, end);
         for (hit_entity, hit_pos, distance) in hits {
             if hit_entity.get_entity().entity_id != self_id {
@@ -2351,10 +2359,10 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
         max_distance: u32,
     ) -> wasmtime::Result<Option<crate::pumpkin::plugin::common::Position>> {
         let player = self.get(&player)?;
-        let res = player.get_target_block(
-            &player.living_entity.entity.world.load_full(),
-            f64::from(max_distance),
-        );
+        let world = player.world();
+        let (start, end) = player.target_block_ray(f64::from(max_distance));
+        crate::world::check_trace(&world, start, end)?;
+        let res = player.get_target_block_on_ray(&world, start, end);
         Ok(res.map(|p| {
             let vec3 = pumpkin_util::math::vector3::Vector3::new(
                 f64::from(p.0.x),
@@ -3136,6 +3144,7 @@ impl pumpkin::plugin::player::HostPlayer for PluginHostState {
     }
 }
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<PluginHostState> {
     async fn wake_up(
         accessor: &Accessor<PluginHostState, Self>,
@@ -3183,6 +3192,9 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
             ))
         })?;
 
+        if !crate::commands::can_dispatch_command(&server) {
+            return Ok(false);
+        }
         let command_str = command.strip_prefix('/').unwrap_or(&command);
         let dispatcher = server.command_dispatcher.load();
         let source = player.get_command_source(&server);
@@ -3204,6 +3216,9 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         })?;
 
         if let Some(command) = message.strip_prefix('/') {
+            if !crate::commands::can_dispatch_command(&server) {
+                return Ok(());
+            }
             let dispatcher = server.command_dispatcher.load();
             let source = player.get_command_source(&server);
             dispatcher.handle_command(&source, command);
@@ -3360,10 +3375,14 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
     ) -> wasmtime::Result<bool> {
         let player = accessor.get_res(&player)?;
         let internal_pos = pumpkin_util::math::position::BlockPos::new(pos.x, pos.y, pos.z);
-        run_blocking(accessor, move || {
-            player.break_block(&player.world(), &internal_pos)
-        })
-        .await
+        let world = player.world();
+        let owner = world
+            .server
+            .upgrade()
+            .filter(|server| server.advanced_config.world.region_tick_scheduler)
+            .map(|_| crate::ownership::ResourceOwner::block_update(&world, internal_pos));
+        let _access = crate::ownership::enter(owner.as_ref())?;
+        run_blocking(accessor, move || player.break_block(&world, &internal_pos)).await
     }
 
     async fn swing_hand(
@@ -3662,17 +3681,14 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
         })?;
         let position = from_wasm_position(position);
 
-        // TODO: relative teleport flags and taking passengers along.
+        if !position.is_finite() {
+            return Err(wasmtime::Error::msg("Teleport position must be finite"));
+        }
         run_blocking(accessor, move || {
-            player.teleport_with_cause(
-                position,
-                yaw,
-                pitch,
-                world,
-                pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
-            );
+            world.request_plugin_teleport(player, position, yaw, pitch)
         })
-        .await
+        .await??;
+        Ok(())
     }
 
     async fn teleport_world(
@@ -3688,21 +3704,28 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
             Ok((state.get(&player)?.clone(), state.take(world)?))
         })?;
         let position = from_wasm_position(position);
-        let runtime = tokio::runtime::Handle::current();
+        if !position.is_finite() {
+            return Err(wasmtime::Error::msg("Teleport position must be finite"));
+        }
         let level_info = world.level_info.load();
         let yaw = yaw.unwrap_or(level_info.spawn_yaw);
         let pitch = pitch.unwrap_or(level_info.spawn_pitch);
         drop(level_info);
 
-        run_blocking(accessor, move || {
-            runtime.block_on(player.teleport_world_with_cause(
-                world,
-                position,
-                Some(yaw),
-                Some(pitch),
-                pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
-            ));
-        })
+        in_active_context(
+            accessor,
+            Box::pin(async move {
+                player
+                    .teleport_world_with_cause(
+                        world,
+                        position,
+                        Some(yaw),
+                        Some(pitch),
+                        pumpkin_core::plugin::player::player_teleport::TeleportCause::Plugin,
+                    )
+                    .await;
+            }),
+        )
         .await
     }
 
@@ -4005,6 +4028,7 @@ impl pumpkin::plugin::player::HostPlayerWithStore<PluginHostState> for HasSelf<P
     }
 }
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
     fn get_version(
         &mut self,
@@ -4188,6 +4212,7 @@ impl pumpkin::plugin::player::HostJavaPlayer for PluginHostState {
     }
 }
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
     for HasSelf<PluginHostState>
 {
@@ -4340,7 +4365,7 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
             Ok(())
         };
 
-        in_active_context(accessor, operation).await?
+        Box::pin(in_active_context(accessor, operation)).await?
     }
 
     async fn clear_dialog(
@@ -4436,6 +4461,7 @@ impl pumpkin::plugin::player::HostJavaPlayerWithStore<PluginHostState>
     }
 }
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::HostBedrockPlayer for PluginHostState {
     fn get_version(
         &mut self,
@@ -4648,6 +4674,7 @@ impl pumpkin::plugin::player::HostBedrockPlayer for PluginHostState {
     }
 }
 
+#[pumpkin_macros::owner_access]
 impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
     for HasSelf<PluginHostState>
 {
@@ -4727,7 +4754,7 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
         };
 
         if let pumpkin_core::net::ClientPlatform::Bedrock(client) = player.client.as_ref() {
-            in_active_context(accessor, client.send_packet(&packet)).await?;
+            Box::pin(in_active_context(accessor, client.send_packet(&packet))).await?;
         }
 
         Ok(())
@@ -4741,7 +4768,11 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
         let player = accessor.get_res(&player)?.clone();
 
         if let Some(bytes) = crate::generated_packets::serialize_bedrock_packet(&packet) {
-            in_active_context(accessor, player.client.send_packet_now_data(bytes)).await?;
+            Box::pin(in_active_context(
+                accessor,
+                player.client.send_packet_now_data(bytes),
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -4775,7 +4806,7 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
                 form_id: pumpkin_protocol::codec::var_uint::VarUInt(form_id),
                 form_ui_json: form_json.to_string(),
             };
-            in_active_context(accessor, client.send_packet(&packet)).await?;
+            Box::pin(in_active_context(accessor, client.send_packet(&packet))).await?;
 
             Ok(form_id)
         } else {
@@ -4826,7 +4857,7 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
                     resource_packs: entries,
                 };
 
-            in_active_context(accessor, client.send_packet(&packs_info)).await?;
+            Box::pin(in_active_context(accessor, client.send_packet(&packs_info))).await?;
         }
         Ok(())
     }
@@ -4884,6 +4915,6 @@ impl pumpkin::plugin::player::HostBedrockPlayerWithStore<PluginHostState>
             Ok(())
         };
 
-        in_active_context(accessor, operation).await?
+        Box::pin(in_active_context(accessor, operation)).await?
     }
 }
