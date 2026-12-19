@@ -3,7 +3,7 @@ use crate::block::entities::piston::PistonBlockEntity;
 use crate::block::entities::{BlockEntity, block_entity_from_nbt, has_unsaved_changes};
 use crate::world::redstone::moving_blocks::MovingBlocks;
 use crossbeam::channel::Receiver;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use pumpkin_data::chunk::Biome;
 use pumpkin_data::item::{BedrockItem, BedrockItemVersion};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
@@ -53,19 +53,16 @@ pub mod region;
 mod region_tests;
 pub mod sleep_status;
 pub mod stopwatches;
+mod tick;
 pub mod time;
 pub(crate) mod vibration;
 pub mod village_siege;
 pub mod wandering_trader_spawner;
 
-use crate::block::RandomTickArgs;
 use crate::world::chunker::is_within_chebyshev_distance;
 use crate::{block::BlockEvent, entity::item::ItemEntity};
 use crate::{
-    block::{
-        registry::BlockRegistry,
-        {OnNeighborUpdateArgs, OnScheduledTickArgs},
-    },
+    block::{OnNeighborUpdateArgs, OnScheduledTickArgs, registry::BlockRegistry},
     command::client_suggestions,
     entity::{
         Entity, EntityBase, RemovalReason,
@@ -369,8 +366,7 @@ pub struct World {
     /// still waiting is not queued twice.
     synced_block_event_queue: std::sync::Mutex<RingSet<BlockEvent, FxBuildHasher>>,
     handling_tick: std::sync::atomic::AtomicBool,
-    /// Block ticks drained for the current tick that have not yet run (vanilla `LevelTicks.toRunThisTickSet`).
-    pending_block_ticks_this_tick: DashSet<(BlockPos, pumpkin_data::BlockId)>,
+    chunk_tick_batches: DashMap<Option<pumpkin_scheduler::RegionRoute>, tick::ChunkTickBatch>,
     /// A map of unsent block changes, keyed by block position.
     unsent_block_changes: std::sync::Mutex<HashMap<BlockPos, BlockStateId>>,
     /// Persisted vanilla POI storage for portals, test controllers, and other block POIs.
@@ -631,7 +627,7 @@ impl World {
             min_y: i32::from(generation_settings.shape.min_y),
             synced_block_event_queue: std::sync::Mutex::new(RingSet::default()),
             handling_tick: std::sync::atomic::AtomicBool::new(false),
-            pending_block_ticks_this_tick: DashSet::new(),
+            chunk_tick_batches: DashMap::new(),
             unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
             pending_portal_teleports: crossbeam::queue::SegQueue::new(),
@@ -1819,7 +1815,7 @@ impl World {
     /// matching vanilla `ServerLevel.isHandlingTick`.
     #[must_use]
     pub fn is_handling_tick(&self) -> bool {
-        self.handling_tick.load(Ordering::Relaxed)
+        self.handling_tick.load(Ordering::Relaxed) || tick::ChunkTickScope::is_active(self)
     }
 
     pub fn add_synced_block_event(&self, pos: BlockPos, block: &Block, r#type: u8, data: u8) {
@@ -3394,9 +3390,7 @@ impl World {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn tick_chunks(self: &Arc<Self>) {
-        const BATCH_SIZE: usize = 32;
         const INHABITED_TIME_BATCH_SIZE: usize = 1024;
         let random_tick_speed = self.level_info.load().game_rules.random_tick_speed;
 
@@ -3407,88 +3401,7 @@ impl World {
             .clone();
         let tick_data = self.level.get_tick_data(&active_chunks, random_tick_speed);
 
-        // 1. Ordered Block Ticks (vanilla `LevelTicks.runCollectedTicks` runs in
-        // `(TickPriority, sub_tick_order)` order; running chunks in parallel breaks priority
-        // ordering and `will_block_tick_this_tick` whenever more than 32 ticks are due).
-        self.pending_block_ticks_this_tick.clear();
-        for scheduled_tick in &tick_data.block_ticks {
-            self.pending_block_ticks_this_tick
-                .insert((scheduled_tick.position, scheduled_tick.value.id));
-        }
-        for scheduled_tick in &tick_data.block_ticks {
-            let pos = scheduled_tick.position;
-            let scheduled_block = scheduled_tick.value;
-            self.pending_block_ticks_this_tick
-                .remove(&(pos, scheduled_block.id));
-            let block = self.get_block(&pos);
-            if block.id != scheduled_block.id {
-                continue;
-            }
-            if let Some(pumpkin_block) = self.block_registry.get_pumpkin_block(block.id) {
-                pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
-                    world: self,
-                    block,
-                    position: &pos,
-                });
-            }
-        }
-        self.pending_block_ticks_this_tick.clear();
-
-        // 2. Parallel Fluid Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .fluid_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let fluid = world.get_fluid(&pos);
-                    if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
-                        pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
-                    }
-                }
-            });
-
-        // 3. Parallel Random Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .random_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let (block, fluid) =
-                        match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
-                            (true, true) => {
-                                let (b, f) = world.get_block_and_fluid(&pos);
-                                (Some(b), Some(f))
-                            }
-                            (true, false) => (Some(world.get_block(&pos)), None),
-                            (false, true) => (None, Some(world.get_fluid(&pos))),
-                            (false, false) => (None, None),
-                        };
-
-                    if let Some(block) = block
-                        && let Some(pumpkin_block) =
-                            world.block_registry.get_pumpkin_block(block.id)
-                    {
-                        pumpkin_block.random_tick(RandomTickArgs {
-                            world: &world,
-                            block,
-                            position: &pos,
-                        });
-                    }
-
-                    if let Some(fluid) = fluid
-                        && let Some(pumpkin_fluid) =
-                            world.block_registry.get_pumpkin_fluid(fluid.id)
-                    {
-                        pumpkin_fluid.random_tick(fluid, &world, &pos);
-                    }
-                }
-            });
+        tick::ChunkTick::apply_batch(self, tick::ChunkTick::iter(&tick_data));
 
         // 4. Calculate Spawn List (Sequential setup)
         let spawn_state = self.spawn_state.load();
@@ -8784,8 +8697,7 @@ impl World {
     /// Returns whether `(block_pos, block)` is queued to run later in the current tick
     /// (vanilla `LevelTicks.willTickThisTick`).
     pub fn will_block_tick_this_tick(&self, block_pos: &BlockPos, block: &Block) -> bool {
-        self.pending_block_ticks_this_tick
-            .contains(&(*block_pos, block.id))
+        tick::ChunkTickScope::is_pending(self, *block_pos, block)
     }
 
     pub fn is_fluid_tick_scheduled(&self, block_pos: &BlockPos, fluid: &Fluid) -> bool {

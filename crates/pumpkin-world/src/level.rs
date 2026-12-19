@@ -17,6 +17,7 @@ use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, Level
 use crate::coordination::{GeneratorSnapshot, WorldCoordinator};
 use crate::generation::generator::WorldGenerator;
 use crate::lighting::DynamicLightEngine;
+use crate::tick::region::{RegionTickScheduler, sample_chunk, step_scheduled};
 use crate::world_info::{Generator, data_files::read_world_gen_settings};
 use crate::{
     chunk::{
@@ -26,7 +27,6 @@ use crate::{
             converter::{ChunkConversionError, RegionFormat, convert_folder},
             file_manager::{ChunkFileManager, LevelFileIO},
         },
-        palette::has_random_ticking_fluid,
     },
     generation::get_world_gen_with_all_settings,
     tick::{ActiveChunks, OrderedTick, ScheduledTick, TickPriority, order},
@@ -38,7 +38,7 @@ use dashmap::{DashMap, Entry};
 use pumpkin_config::{chunk::ChunkConfig, lighting::LightingEngineConfig, world::LevelConfig};
 use pumpkin_data::biome::Biome;
 use pumpkin_data::dimension::Dimension;
-use pumpkin_data::{Block, BlockStateId, block_properties::has_random_ticks, fluid::Fluid};
+use pumpkin_data::{Block, BlockStateId, fluid::Fluid};
 use pumpkin_util::math::{position::BlockPos, vector2::Vector2};
 use pumpkin_util::world_seed::Seed;
 use rustc_hash::{FxBuildHasher, FxHashSet};
@@ -145,6 +145,7 @@ pub struct Level {
     entity_saver: Arc<EntitySaver>,
 
     coordinator: WorldCoordinator,
+    region_tick_scheduler: Option<RegionTickScheduler>,
 
     /// Handles runtime lighting updates
     pub light_engine: DynamicLightEngine,
@@ -174,13 +175,21 @@ pub struct Level {
     pub chunk_listener: Arc<ChunkListener>,
 }
 
+/// The block, fluid, and random ticks collected for the world to run.
+///
+/// Collection has already advanced the scheduled queues. Keep these lists
+/// until the callbacks finish, even when a region misses its deadline.
+#[derive(Default)]
 pub struct TickData {
     pub block_ticks: Vec<OrderedTick<&'static Block>>,
     pub fluid_ticks: Vec<OrderedTick<&'static Fluid>>,
     pub random_ticks: Vec<RandomTickSample>,
 }
 
-#[derive(Clone, Copy)]
+/// A sampled position and the kinds of random tick it needs.
+///
+/// Both flags can be set when a block and its fluid tick at the same position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RandomTickSample {
     pub position: BlockPos,
     pub tick_block: bool,
@@ -437,6 +446,9 @@ impl Level {
             world_portal: ArcSwap::new(Arc::new(None)),
             chunk_save_hook: ArcSwap::new(Arc::new(None)),
             coordinator: WorldCoordinator::new(world_gen),
+            region_tick_scheduler: level_config
+                .region_tick_scheduler
+                .then(RegionTickScheduler::new),
             level_folder,
             lighting_config: level_config.lighting,
             light_engine: DynamicLightEngine::new(),
@@ -604,6 +616,9 @@ impl Level {
         let world_id = self.level_folder.root_folder.display();
         info!("Saving level ({})...", world_id);
         self.coordinator.stop();
+        if let Some(scheduler) = &self.region_tick_scheduler {
+            scheduler.shutdown().await;
+        }
         self.cancel_token.cancel();
         self.shut_down_chunk_system.store(true, Ordering::Relaxed);
         self.level_channel.notify();
@@ -813,94 +828,129 @@ impl Level {
         });
     }
 
+    /// Collects random ticks and advances scheduled queues for one world tick.
+    ///
+    /// Use [`Self::get_tick_data_except`] when some regions are still finishing
+    /// an earlier tick.
     pub fn get_tick_data(
         &self,
         active_chunks: &FxHashSet<Vector2<i32>>,
         random_tick_speed: i64,
     ) -> TickData {
-        let samples_per_section = random_tick_speed.max(0);
+        self.get_tick_data_except(
+            active_chunks,
+            random_tick_speed,
+            &crate::region::DeferredRegions::default(),
+        )
+    }
 
-        let mut ticks = TickData {
-            block_ticks: Vec::new(),
-            fluid_ticks: Vec::new(),
-            random_ticks: Vec::with_capacity(active_chunks.len() * 3),
-        };
+    /// Collects ticks for the chunks allowed by `deferred`.
+    ///
+    /// The active set only controls random ticks. Scheduled updates can
+    /// also run outside that set, so removing a chunk from `active_chunks`
+    /// alone would still advance its block and fluid queues.
+    pub fn get_tick_data_except(
+        &self,
+        active_chunks: &FxHashSet<Vector2<i32>>,
+        random_tick_speed: i64,
+        deferred: &crate::region::DeferredRegions,
+    ) -> TickData {
+        self.collect_ticks(active_chunks.iter(), random_tick_speed, deferred)
+    }
 
-        // 1. Process active chunks (random ticks, block entities)
-        for pos in active_chunks {
-            if let Some(chunk) = self.loaded_chunks.get(pos) {
-                let chunk = chunk.value();
-                let chunk_x_base = chunk.x * 16;
-                let chunk_z_base = chunk.z * 16;
-                let section_count = chunk.section.count;
+    /// Collects the same updates as [`Self::get_tick_data_except`] using the
+    /// loaded positions shared with weather and spawning for this tick.
+    pub fn collect_chunk_ticks(
+        &self,
+        active_chunks: &Arc<ActiveChunks>,
+        random_tick_speed: i64,
+        deferred: &crate::region::DeferredRegions,
+    ) -> TickData {
+        let loaded = self.loaded_active_chunks(active_chunks);
+        self.collect_ticks(loaded.iter(), random_tick_speed, deferred)
+    }
 
-                // Use the bitmask to skip sections
-                let mask = chunk.section.randomly_ticking_mask.load();
-                if mask.iter().any(|&word| word != 0) {
-                    let sections = chunk
-                        .section
-                        .block_sections
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let min_y = chunk.section.min_y;
-
-                    for i in crate::chunk::iter_random_tick_sections(mask)
-                        .take_while(|&i| i < section_count.min(sections.len()))
-                    {
-                        let y_base = min_y + (i as i32 * 16);
-                        for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
-                            let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
-
-                            let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
-                            let tick_block = has_random_ticks(block_state_id);
-                            let tick_fluid = has_random_ticking_fluid(block_state_id);
-                            if tick_block || tick_fluid {
-                                ticks.random_ticks.push(RandomTickSample {
-                                    position: BlockPos::new(
-                                        chunk_x_base + x_offset as i32,
-                                        y_base + y_in_section as i32,
-                                        chunk_z_base + z_offset as i32,
-                                    ),
-                                    tick_block,
-                                    tick_fluid,
-                                });
-                            }
-                        }
-                    }
+    fn collect_ticks<'a>(
+        &self,
+        active_chunks: impl ExactSizeIterator<Item = &'a Vector2<i32>> + Clone,
+        random_tick_speed: i64,
+        deferred: &crate::region::DeferredRegions,
+    ) -> TickData {
+        if let Some(scheduler) = &self.region_tick_scheduler {
+            match scheduler.tick_sync_except(
+                &self.loaded_chunks,
+                &self.chunks_with_scheduled_ticks,
+                active_chunks.clone(),
+                random_tick_speed.max(0),
+                rand::random(),
+                deferred,
+            ) {
+                Ok(ticks) => return ticks,
+                Err(pumpkin_scheduler::SchedulerError::QueueBytesFull { .. }) => {
+                    let speed = RegionTickScheduler::serial_sample_speed(
+                        active_chunks.len(),
+                        random_tick_speed,
+                    );
+                    warn!(
+                        "Regional tick buffers are full, collecting serially at random tick speed {speed}"
+                    );
+                    return scheduler
+                        .run_serial(|| self.get_tick_data_serial(active_chunks, speed, deferred))
+                        .unwrap_or_default();
                 }
+                Err(err) => warn!("Failed to collect region ticks before commit: {err}"),
             }
         }
+        let collect = || self.get_tick_data_serial(active_chunks, random_tick_speed, deferred);
+        if let Some(scheduler) = &self.region_tick_scheduler {
+            return scheduler.run_serial(collect).unwrap_or_default();
+        }
+        collect()
+    }
 
-        // 2. Process chunks with scheduled ticks
-        // We collect keys first to avoid holding DashSet shard lock while accessing loaded_chunks (deadlock risk)
-        let scheduled_chunk_pos: Vec<_> = self
+    fn get_tick_data_serial<'a>(
+        &self,
+        active_chunks: impl ExactSizeIterator<Item = &'a Vector2<i32>>,
+        random_tick_speed: i64,
+        deferred: &crate::region::DeferredRegions,
+    ) -> TickData {
+        let mut ticks = TickData::default();
+        if random_tick_speed > 0 {
+            ticks
+                .random_ticks
+                .reserve((active_chunks.len() * 3).next_power_of_two());
+        }
+        for pos in active_chunks {
+            if deferred.contains_chunk(*pos) {
+                continue;
+            }
+            if let Some(chunk) = self.loaded_chunks.get(pos) {
+                sample_chunk(
+                    chunk.value(),
+                    random_tick_speed.max(0),
+                    rand::random,
+                    &mut ticks.random_ticks,
+                );
+            }
+        }
+        let scheduled: Vec<_> = self
             .chunks_with_scheduled_ticks
             .iter()
-            .map(|p| *p)
+            .map(|pos| *pos)
             .collect();
-        for pos in scheduled_chunk_pos {
-            if let Some(chunk) = self.loaded_chunks.get(&pos) {
-                let chunk = chunk.value();
-                ticks.block_ticks.append(&mut chunk.block_ticks.step_tick());
-                ticks.fluid_ticks.append(&mut chunk.fluid_ticks.step_tick());
-
-                // Enqueue releases the queue lock before registering the chunk.
-                self.chunks_with_scheduled_ticks.remove_if(&pos, |_| {
-                    !chunk.block_ticks.has_ticks() && !chunk.fluid_ticks.has_ticks()
-                });
-            } else if let dashmap::mapref::entry::Entry::Vacant(_entry) =
-                self.loaded_chunks.entry(pos)
-            {
-                self.chunks_with_scheduled_ticks.remove(&pos);
+        for pos in scheduled {
+            if deferred.contains_chunk(pos) {
+                continue;
             }
+            step_scheduled(
+                &self.loaded_chunks,
+                &self.chunks_with_scheduled_ticks,
+                pos,
+                &mut ticks,
+            );
         }
-
         ticks.block_ticks.sort_unstable();
         ticks.fluid_ticks.sort_unstable();
-
         ticks
     }
 
@@ -1827,6 +1877,143 @@ mod tests {
     use pumpkin_config::world::LevelConfig;
     use pumpkin_nbt::compound::NbtCompound;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn loaded_positions_keep_tick_order_when_the_active_area_changes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let level = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )?;
+        let mut active = Arc::new(
+            (0..64)
+                .map(|x| Vector2::new(x, 0))
+                .collect::<ActiveChunks>(),
+        );
+        let expected: Vec<_> = active.iter().copied().step_by(7).collect();
+        for pos in expected.iter().rev() {
+            level
+                .loaded_chunks
+                .insert(*pos, ChunkData::empty_sync(pos.x, pos.y));
+        }
+        let all = level.loaded_active_chunks(&active);
+        assert_eq!(&*all, expected.as_slice());
+        assert!(Arc::ptr_eq(&all, &level.loaded_active_chunks(&active)));
+
+        // A delayed turn gets its own selection, even if the number of loaded chunks is unchanged.
+        for pos in &expected[1..] {
+            Arc::make_mut(&mut active).remove(pos);
+        }
+        Arc::make_mut(&mut active).index_tick_order();
+        assert_eq!(&*level.loaded_active_chunks(&active), &expected[..1]);
+        assert_eq!(&*all, expected.as_slice());
+        level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn region_tick_bridge_drains_due_work_once_through_region_owners() {
+        let folder = TempDir::new().unwrap();
+        let config = LevelConfig {
+            region_tick_scheduler: true,
+            ..LevelConfig::default()
+        };
+        let level = Level::from_root_folder(
+            &config,
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )
+        .unwrap();
+        let active: FxHashSet<_> = [Vector2::new(-33, 0), Vector2::new(32, 0)]
+            .into_iter()
+            .collect();
+        for pos in &active {
+            level
+                .loaded_chunks
+                .insert(*pos, ChunkData::empty_sync(pos.x, pos.y));
+            level.schedule_block_tick(
+                &Block::STONE,
+                BlockPos::new(pos.x * 16, 0, pos.y * 16),
+                0,
+                TickPriority::Normal,
+            );
+        }
+        let first = level.get_tick_data(&active, 0);
+        assert_eq!(first.block_ticks.len(), 2);
+        assert_eq!(
+            level.region_tick_scheduler.as_ref().unwrap().region_count(),
+            2
+        );
+        assert!(level.get_tick_data(&active, 0).block_ticks.is_empty());
+
+        level.schedule_block_tick(
+            &Block::STONE,
+            BlockPos::new(512, 0, 0),
+            0,
+            TickPriority::Normal,
+        );
+        let fallback = level.get_tick_data(&active, i64::MAX);
+        assert_eq!(fallback.block_ticks.len(), 1);
+        assert!(level.get_tick_data(&active, 0).block_ticks.is_empty());
+        level.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_entity_chunk_delivery_to_a_full_channel()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = TempDir::new()?;
+        let level = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )?;
+        let chunks = (0..=i32::try_from(ENTITY_CHUNK_CHANNEL_CAPACITY)?)
+            .map(|x| Vector2::new(x, 0))
+            .collect();
+        let receiver = level.receive_entity_chunks(chunks);
+        // Leave the receiver open, just as a player waiting for terrain would.
+        timeout(Duration::from_secs(5), async {
+            while level.loaded_entity_chunks.len() <= receiver.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(receiver.capacity(), 0);
+        timeout(Duration::from_secs(5), level.shutdown()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_entity_chunks_are_delivered_even_when_the_channel_fills()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = TempDir::new()?;
+        let level = Level::from_root_folder(
+            &LevelConfig::default(),
+            folder.path().to_path_buf(),
+            0,
+            Dimension::OVERWORLD,
+        )?;
+        let chunks: Vec<_> = (0..=i32::try_from(ENTITY_CHUNK_CHANNEL_CAPACITY)?)
+            .map(|x| Vector2::new(x, 0))
+            .collect();
+        for &pos in &chunks {
+            level.spawn_entity_generation(pos);
+        }
+        let mut receiver = level.receive_entity_chunks(chunks.clone());
+        for pos in chunks {
+            let (chunk, first_load) = receiver.recv().await.ok_or("Missing cached entity chunk")?;
+            let chunk = chunk.upgrade().ok_or("Entity chunk was evicted")?;
+            assert_eq!((chunk.x, chunk.z), (pos.x, pos.y));
+            assert!(!first_load);
+        }
+        level.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cleaning_entity_chunk_keeps_it_cached_until_saved() {
