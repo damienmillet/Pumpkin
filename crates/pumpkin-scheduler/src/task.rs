@@ -13,7 +13,7 @@ use std::{
 
 use futures::channel::oneshot;
 
-use crate::{ExecutionDomain, SchedulerError};
+use crate::{ExecutionDomain, SchedulerError, region::RegionWait};
 
 /// Identifies one task accepted by a scheduler.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -118,10 +118,14 @@ impl<T> TaskRequest<T> {
 /// An awaitable handle to an owned task's result.
 ///
 /// Dropping the handle does not cancel its active work.
+/// Waiting on an owned region task can return [`SchedulerError::RegionDependencyCycle`]
+/// if the caller holds a region the task needs. Work that has already started
+/// may still finish.
 #[must_use = "await the handle to observe task completion or failure"]
 pub struct TaskHandle<T = ()> {
     pub(crate) context: TaskContext,
     pub(crate) result: oneshot::Receiver<Result<T, SchedulerError>>,
+    pub(crate) region_wait: Option<RegionWait>,
 }
 
 impl<T> TaskHandle<T> {
@@ -143,8 +147,14 @@ impl<T> Future for TaskHandle<T> {
     type Output = Result<T, SchedulerError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.result)
-            .poll(cx)
-            .map(|result| result.unwrap_or(Err(SchedulerError::Stopped)))
+        match Pin::new(&mut self.result).poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result.unwrap_or(Err(SchedulerError::Stopped))),
+            Poll::Pending => {
+                if let Some(wait) = &self.region_wait {
+                    wait.register()?;
+                }
+                Poll::Pending
+            }
+        }
     }
 }

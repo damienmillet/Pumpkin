@@ -101,6 +101,18 @@ fn start(
     .unwrap()
 }
 
+// The FIFO driver polls all earlier ready entries before this one.
+async fn drain_ready(region: &RegionScheduler<u64>) {
+    region
+        .submit(
+            region.route(),
+            TaskRequest::new(region.domain(), |_| async { Ok(()) }),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn parked_region_does_not_hold_another_region_or_its_state() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -411,15 +423,7 @@ async fn suspended_operation_excludes_roots_but_admits_its_callback() {
                 next_region.step_in(&context, None, |state, _| *state += 10)
             })
             .unwrap();
-        // The driver must poll the contender before this later queue entry.
-        region
-            .submit(
-                region.route(),
-                TaskRequest::new(region.domain(), |_| async { Ok(()) }),
-            )
-            .unwrap()
-            .await
-            .unwrap();
+        drain_ready(&region).await;
         assert!(matches!(
             started_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -1013,4 +1017,353 @@ async fn nested_session_waits_participate_in_cycle_detection() {
     drop(pending);
     drop(second);
     assert!(b.begin(b.route()).await.is_ok());
+}
+
+#[tokio::test]
+async fn idle_waits_reject_self_and_indirect_cycles() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let second = b.owner().begin(b.route()).await.unwrap();
+
+    let mut own = std::pin::pin!(first.context().scope(a.owner().wait_until_idle()));
+    assert!(matches!(
+        futures::poll!(&mut own),
+        std::task::Poll::Ready(Err(SchedulerError::RegionDependencyCycle { .. }))
+    ));
+
+    let mut wait = Box::pin(first.context().scope(b.owner().wait_until_idle()));
+    assert!(futures::poll!(&mut wait).is_pending());
+    let mut reverse = Box::pin(second.context().scope(a.owner().begin(a.route())));
+    assert!(matches!(
+        futures::poll!(&mut reverse),
+        std::task::Poll::Ready(Err(SchedulerError::RegionDependencyCycle { .. }))
+    ));
+    drop(second);
+    assert!(matches!(
+        futures::poll!(&mut wait),
+        std::task::Poll::Ready(Ok(()))
+    ));
+}
+
+#[tokio::test]
+async fn nested_session_reuses_the_callers_reservation() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let mut nested = std::pin::pin!(a.run(0, |_| async {
+        let session = b.owner().begin(b.route()).await?;
+        session
+            .context()
+            .scope(async {
+                assert!(matches!(
+                    a.owner().begin(a.route()).await,
+                    Err(SchedulerError::RegionBusy { .. })
+                ));
+                a.run_sync(0, |context| {
+                    a.step_in(context, None, |value, _| *value += 1)
+                })
+                .await?
+            })
+            .await
+    }));
+    assert!(matches!(
+        futures::poll!(&mut nested),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert_eq!(a.owner().completed_operations(), 1);
+}
+
+#[tokio::test]
+async fn a_started_child_keeps_its_reservation_when_the_root_returns() {
+    let region = start(1, 1, 0, 3, 8192);
+    let target = region.clone();
+    let (entered, started) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let root = region
+        .submit_owned(region.route(), 0, move |parent| async move {
+            let child = target.clone();
+            let handle = target.submit_callback(&parent, 0, move |context| async move {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+                child.step_in(&context, None, |state, _| *state += 1)?;
+                let nested = child.clone();
+                child
+                    .submit_owned(child.route(), 0, move |context| async move {
+                        nested.step_in(&context, None, |state, _| *state += 1)
+                    })?
+                    .await
+            })?;
+            started.await.unwrap();
+            Ok(handle)
+        })
+        .unwrap();
+    let child = root.await.unwrap();
+    assert!(region.owner().try_run(|_| ()).unwrap().is_none());
+    release.send(()).unwrap();
+    child.await.unwrap();
+    assert_eq!(
+        region
+            .step(region.route(), None, |state, _| *state)
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn owner_shutdown_cancels_parked_tasks_and_releases_their_budget() {
+    for retire in [false, true] {
+        let region = start(1, 1, 0, 1, 4096);
+        let (entered, started) = oneshot::channel();
+        let task = region
+            .submit(
+                region.route(),
+                TaskRequest::new(region.domain(), move |_| async {
+                    entered.send(()).unwrap();
+                    std::future::pending::<Result<(), SchedulerError>>().await
+                }),
+            )
+            .unwrap();
+        started.await.unwrap();
+        if retire {
+            region
+                .owner()
+                .begin(region.route())
+                .await
+                .unwrap()
+                .retire()
+                .unwrap();
+        } else {
+            region.owner().stop();
+        }
+        assert_eq!(region.retained_bytes(), 0);
+        assert!(matches!(task.await, Err(SchedulerError::Stopped)));
+    }
+}
+
+#[tokio::test]
+async fn panicking_after_an_owned_step_stops_the_region_and_its_queue() {
+    let region = start(1, 1, 0, 2, 8192);
+    let parked = region
+        .submit(
+            region.route(),
+            TaskRequest::new(region.domain(), |_| {
+                std::future::pending::<Result<(), SchedulerError>>()
+            }),
+        )
+        .unwrap();
+    let owner = region.owner().clone();
+    let task = region
+        .submit_owned::<(), _, _>(region.route(), 0, move |context| async move {
+            owner.step_in(&context, None, |value, _| *value = 1)?;
+            tokio::task::yield_now().await;
+            panic!("interrupted after a successful state change")
+        })
+        .unwrap();
+    assert!(matches!(
+        task.await,
+        Err(SchedulerError::TaskPanicked { .. })
+    ));
+    assert!(!region.owner().is_active());
+    assert!(matches!(parked.await, Err(SchedulerError::Stopped)));
+}
+
+#[tokio::test]
+async fn a_panicking_reentrant_poll_invalidates_the_owner_even_if_caught() {
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+
+    let region = start(1, 1, 0, 1, 4096);
+    region
+        .run(0, |_| async {
+            let nested = region.owner().run::<(), _, _>(region.route(), |_| async {
+                panic!("reentrant callback failed")
+            });
+            assert!(AssertUnwindSafe(nested).catch_unwind().await.is_err());
+            assert!(!region.owner().is_active());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_pending_handle_removes_the_wait_without_cancelling_the_task() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 2, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let second = b.owner().begin(b.route()).await.unwrap();
+    let (complete, completed) = oneshot::channel();
+    let task = first
+        .context()
+        .with(|| {
+            b.submit_owned(b.route(), 0, move |_| async move {
+                complete.send(()).unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    let mut wait = Box::pin(first.context().scope(task));
+    assert!(futures::poll!(&mut wait).is_pending());
+    drop(wait);
+
+    let mut reverse = Box::pin(second.context().scope(a.owner().begin(a.route())));
+    assert!(futures::poll!(&mut reverse).is_pending());
+    drop(first);
+    reverse.await.unwrap();
+    drop(second);
+    completed.await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_pending_wait_on_an_owned_task_can_close_a_cycle() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 2, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let second = b.owner().begin(b.route()).await.unwrap();
+    let task = b.submit_owned(b.route(), 0, |_| async { Ok(()) }).unwrap();
+    let mut wait = Box::pin(first.context().scope(task));
+    assert!(futures::poll!(&mut wait).is_pending());
+    let mut reverse = Box::pin(second.context().scope(a.owner().begin(a.route())));
+    assert!(matches!(
+        futures::poll!(&mut reverse),
+        std::task::Poll::Ready(Err(SchedulerError::RegionDependencyCycle { .. }))
+    ));
+    drop(second);
+    // Finish the queued operation without polling its handle again.
+    drain_ready(&b).await;
+    let later = b.owner().begin(b.route()).await.unwrap();
+    let mut reverse = Box::pin(later.context().scope(a.owner().begin(a.route())));
+    assert!(futures::poll!(&mut reverse).is_pending());
+    wait.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_independent_wait_on_a_started_callback_detects_a_cycle() {
+    let a = start(1, 1, 0, 3, 8192);
+    let b = start(2, 1, 0, 1, 4096);
+    let second = b.owner().begin(b.route()).await.unwrap();
+    let (entered, started) = oneshot::channel();
+    let target = a.clone();
+    let child = a
+        .submit_owned(a.route(), 0, move |parent| async move {
+            let child = target.submit_callback(&parent, 0, move |_| async move {
+                entered.send(()).unwrap();
+                b.owner().begin(b.route()).await?;
+                Ok(())
+            })?;
+            started.await.unwrap();
+            Ok(child)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut wait = std::pin::pin!(second.context().scope(child));
+    assert!(matches!(
+        futures::poll!(&mut wait),
+        std::task::Poll::Ready(Err(SchedulerError::RegionDependencyCycle { .. }))
+    ));
+    drop(second);
+    a.owner().wait_until_idle().await.unwrap();
+}
+
+#[tokio::test]
+async fn detaching_a_task_also_removes_transitive_dependencies() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let c = start(3, 1, 0, 1, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let third = c.owner().begin(c.route()).await.unwrap();
+    let (entered, started) = oneshot::channel();
+    let task = first
+        .context()
+        .with(|| {
+            b.submit_owned(b.route(), 0, move |_| async move {
+                entered.send(()).unwrap();
+                c.owner().begin(c.route()).await?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let mut wait = Box::pin(first.context().scope(task));
+    assert!(futures::poll!(&mut wait).is_pending());
+    started.await.unwrap();
+    drop(wait);
+    let mut reverse = Box::pin(third.context().scope(a.owner().begin(a.route())));
+    assert!(futures::poll!(&mut reverse).is_pending());
+    drop(first);
+    reverse.await.unwrap();
+    drop(third);
+    b.owner().wait_until_idle().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_wait_cannot_start_a_queued_mutation_later() {
+    let a = start(1, 1, 0, 2, 8192);
+    let b = start(2, 1, 0, 1, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let second = b.owner().begin(b.route()).await.unwrap();
+    let mut wait = Box::pin(first.context().scope(b.owner().begin(b.route())));
+    assert!(futures::poll!(&mut wait).is_pending());
+    let target = a.clone();
+    let task = a
+        .submit_owned(a.route(), 0, move |context| async move {
+            target.step_in(&context, None, |state, _| *state += 1)
+        })
+        .unwrap();
+    drain_ready(&a).await;
+    assert!(matches!(
+        second.context().scope(task).await,
+        Err(SchedulerError::RegionDependencyCycle { .. })
+    ));
+    // A is still reserved. Rejection must wake the parked job to free its slot.
+    drain_ready(&a).await;
+    assert_eq!(a.retained_bytes(), 0);
+    drop(wait);
+    drop(first);
+    drop(second);
+    assert_eq!(a.step(a.route(), None, |state, _| *state).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_caught_synchronous_callback_panic_invalidates_its_session() {
+    let region = start(1, 1, 0, 1, 4096);
+    let session = region.owner().begin(region.route()).await.unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        session.context().execute(|| {
+            session.step(None, |value, _| *value = 1).unwrap();
+            panic!("interrupted after the state change");
+        });
+    }));
+    assert!(result.is_err());
+    assert!(!region.owner().is_active());
+}
+
+#[tokio::test]
+async fn a_callback_cannot_wait_for_an_ancestor_it_retains() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 2, 8192);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let target = b.clone();
+    let task = first
+        .context()
+        .with(|| {
+            b.submit_owned(b.route(), 0, move |context| async move {
+                target
+                    .submit_callback(&context, 0, move |_| async move {
+                        let mut idle = std::pin::pin!(a.owner().wait_until_idle());
+                        assert!(matches!(
+                            futures::poll!(&mut idle),
+                            std::task::Poll::Ready(Err(
+                                SchedulerError::RegionDependencyCycle { .. }
+                            ))
+                        ));
+                        Ok(())
+                    })?
+                    .await
+            })
+        })
+        .unwrap();
+    // There is no pending A to B edge. The callback itself holds A alive.
+    task.await.unwrap();
+    drop(first);
 }

@@ -112,7 +112,22 @@ pub struct GlobalScheduler {
     shared: Arc<Shared>,
 }
 
+/// An owner can close its queue without keeping the tasks that use it alive.
+pub struct WeakGlobalScheduler(Weak<Shared>);
+
+impl WeakGlobalScheduler {
+    pub(crate) fn stop(self) {
+        if let Some(shared) = self.0.upgrade() {
+            GlobalScheduler { shared }.stop();
+        }
+    }
+}
+
 impl GlobalScheduler {
+    pub(crate) fn downgrade(&self) -> WeakGlobalScheduler {
+        WeakGlobalScheduler(Arc::downgrade(&self.shared))
+    }
+
     pub fn start(
         config: SchedulerConfig,
         executor: &dyn TaskExecutor,
@@ -245,6 +260,7 @@ impl GlobalScheduler {
         Ok(TaskHandle {
             context,
             result: receiver,
+            region_wait: None,
         })
     }
 }

@@ -308,6 +308,8 @@ impl CpuExecutor {
     ///
     /// A background worker must not wait here if the simulation can in turn
     /// depend on that worker's result.
+    /// Release any region state borrows first. The worker runs the job as
+    /// a step of the caller's region operation.
     ///
     /// # Panics
     ///
@@ -315,23 +317,30 @@ impl CpuExecutor {
     pub fn install<T: Send>(&self, job: impl FnOnce() -> T + Send) -> T {
         assert_eq!(self.class, CpuWorkClass::Simulation);
         let region = RegionContext::current();
+        let run = move || match region {
+            Some(context) => context.execute(job),
+            None => RegionContext::with_optional(None, job),
+        };
         let pools = &self.pools;
-        let track_job = pools.simulation.current_thread_index().is_none();
-        pools.simulation.install(move || {
+        if pools.simulation.current_thread_index().is_some() {
             // Reentry already occupies a simulation slot on this worker.
-            let _finished = track_job.then(|| {
+            return run();
+        }
+        // The caller cannot hold the execution permit while waiting for the worker to take it.
+        RegionContext::suspend_execution(|| {
+            pools.simulation.install(move || {
                 pools
                     .queues
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .running[0] += 1;
-                RunningJobGuard {
+                let _finished = RunningJobGuard {
                     pools: pools.clone(),
                     class: 0,
                     single_threaded: false,
-                }
-            });
-            RegionContext::with_optional(region, job)
+                };
+                run()
+            })
         })
     }
 
@@ -351,6 +360,34 @@ impl CpuExecutor {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn installed_simulation_can_reenter_the_calling_region() {
+        use crate::{RegionDomainId, RegionOwner, RegionRoute};
+
+        let simulation = CpuExecutor {
+            pools: CpuExecutor::build(1).unwrap(),
+            class: CpuWorkClass::Simulation,
+        };
+        let caller = CpuExecutor {
+            pools: simulation.pools.clone(),
+            class: CpuWorkClass::Compute,
+        };
+        let route = RegionRoute {
+            id: RegionDomainId::new(42),
+            generation: 1,
+        };
+        let owner = RegionOwner::new(route, ());
+        let (send, receive) = mpsc::channel();
+        caller.spawn(move || {
+            let result = owner.try_run(|_| {
+                simulation.install(|| owner.invoke(&RegionContext::current().unwrap(), || 42))
+            });
+            send.send(result).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(result, Ok(Some(Ok(42)))), "{result:?}");
+    }
 
     #[tokio::test]
     async fn cpu_jobs_keep_the_operation_context_without_leaking_it_to_later_jobs() {
