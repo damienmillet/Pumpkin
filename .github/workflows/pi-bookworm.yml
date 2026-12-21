@@ -1,0 +1,47 @@
+name: Build for Raspberry Pi OS Bookworm
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+concurrency:
+  group: pi-bookworm
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fat LTO OOMs small runners
+  CARGO_PROFILE_RELEASE_LTO: thin
+
+jobs:
+  build:
+    name: pumpkin-ARM64-Bookworm
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 240
+    container:
+      # glibc 2.36, same as Raspberry Pi OS Bookworm
+      image: debian:bookworm
+    steps:
+      - name: Install build deps
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build release
+        run: cargo build --release
+      - name: Prepare artifact
+        run: |
+          mkdir -p dist
+          cp target/release/pumpkin dist/pumpkin-ARM64-Linux-Bookworm
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pumpkin-ARM64-Linux-Bookworm
+          compression-level: 9
+          path: dist/pumpkin-ARM64-Linux-Bookworm
