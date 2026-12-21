@@ -115,16 +115,21 @@ impl<T> TaskRequest<T> {
     }
 }
 
+type TaskReceiver<T> = oneshot::Receiver<Result<T, SchedulerError>>;
+
 /// An awaitable handle to an owned task's result.
 ///
-/// Dropping the handle does not cancel its active work.
+/// Await `&mut handle` to keep the handle if the wait is cancelled. Dropping
+/// the wait or the handle leaves the task running. Use `handle.into_future()`
+/// with combinators that require a [`Future`].
+///
 /// Waiting on an owned region task can return [`SchedulerError::RegionDependencyCycle`]
 /// if the caller holds a region the task needs. Work that has already started
 /// may still finish.
 #[must_use = "await the handle to observe task completion or failure"]
 pub struct TaskHandle<T = ()> {
     pub(crate) context: TaskContext,
-    pub(crate) result: oneshot::Receiver<Result<T, SchedulerError>>,
+    pub(crate) result: TaskReceiver<T>,
     pub(crate) region_wait: Option<RegionWait>,
 }
 
@@ -143,7 +148,41 @@ impl<T> TaskHandle<T> {
     }
 }
 
-impl<T> Future for TaskHandle<T> {
+impl<T> IntoFuture for TaskHandle<T> {
+    type Output = Result<T, SchedulerError>;
+    type IntoFuture = TaskCompletion<TaskReceiver<T>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        TaskCompletion {
+            result: self.result,
+            region_wait: self.region_wait,
+        }
+    }
+}
+
+impl<'a, T> IntoFuture for &'a mut TaskHandle<T> {
+    type Output = Result<T, SchedulerError>;
+    type IntoFuture = TaskCompletion<&'a mut TaskReceiver<T>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        TaskCompletion {
+            result: &mut self.result,
+            region_wait: self.region_wait.clone(),
+        }
+    }
+}
+
+/// A single wait for a task result. Dropping this future releases the current
+/// region dependency even when the caller keeps the [`TaskHandle`].
+pub struct TaskCompletion<F> {
+    result: F,
+    region_wait: Option<RegionWait>,
+}
+
+impl<T, F> Future for TaskCompletion<F>
+where
+    F: Future<Output = Result<Result<T, SchedulerError>, oneshot::Canceled>> + Unpin,
+{
     type Output = Result<T, SchedulerError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {

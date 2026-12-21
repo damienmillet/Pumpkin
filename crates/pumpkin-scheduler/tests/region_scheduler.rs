@@ -638,7 +638,7 @@ async fn opposing_region_roots_report_a_dependency_cycle_instead_of_deadlocking(
         b_ready.await.unwrap();
         release_a.send(()).unwrap();
         release_b.send(()).unwrap();
-        let (first, second) = futures::join!(first, second);
+        let (first, second) = futures::join!(first.into_future(), second.into_future());
         assert!(matches!(
             (&first, &second),
             (Ok(()), Err(SchedulerError::RegionDependencyCycle { .. }))
@@ -1047,6 +1047,32 @@ async fn idle_waits_reject_self_and_indirect_cycles() {
 }
 
 #[tokio::test]
+async fn a_pending_join_blocks_a_reverse_dependency_only_until_cancelled() {
+    use futures::FutureExt;
+
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let second = b.owner().begin(b.route()).await.unwrap();
+    let _invocation = second.context().retain().unwrap();
+    let reverse = || {
+        second
+            .context()
+            .scope(a.owner().begin(a.route()))
+            .now_or_never()
+    };
+
+    let mut join = Box::pin(first.context().scope(b.owner().join()));
+    assert!(futures::poll!(&mut join).is_pending());
+    assert!(matches!(
+        reverse(),
+        Some(Err(SchedulerError::RegionDependencyCycle { .. }))
+    ));
+    drop(join);
+    assert!(reverse().is_none());
+}
+
+#[tokio::test]
 async fn nested_session_reuses_the_callers_reservation() {
     let a = start(1, 1, 0, 1, 4096);
     let b = start(2, 1, 0, 1, 4096);
@@ -1141,6 +1167,72 @@ async fn owner_shutdown_cancels_parked_tasks_and_releases_their_budget() {
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_each_running_root_poll() {
+    use futures::FutureExt;
+
+    fn stop_during_poll(owner: &RegionOwner<u64>) {
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                owner.stop();
+                assert!(owner.join().now_or_never().is_none());
+            });
+        });
+    }
+
+    let direct = start(1, 1, 0, 1, 4096);
+    direct
+        .owner()
+        .run(direct.route(), |_| {
+            stop_during_poll(direct.owner());
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+    assert!(matches!(direct.owner().join().now_or_never(), Some(Ok(()))));
+
+    let inline = start(2, 1, 0, 1, 4096);
+    inline
+        .run(0, |_| async {
+            tokio::task::yield_now().await;
+            stop_during_poll(inline.owner());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(inline.owner().join().now_or_never(), Some(Ok(()))));
+
+    let queued = start(3, 1, 0, 1, 4096);
+    let owner = queued.owner().clone();
+    queued
+        .submit_owned(queued.route(), 0, move |_| async move {
+            stop_during_poll(&owner);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(matches!(queued.owner().join().now_or_never(), Some(Ok(()))));
+}
+
+#[tokio::test]
+async fn shutdown_skips_suspended_roots_and_prevents_their_next_poll() {
+    use futures::FutureExt;
+
+    let region = start(1, 1, 0, 1, 4096);
+    let mut root = std::pin::pin!(region.run::<(), _, _>(0, |_| async {
+        tokio::task::yield_now().await;
+        panic!("resumed after shutdown")
+    }));
+    assert!(futures::poll!(&mut root).is_pending());
+    region.owner().stop();
+    assert!(matches!(region.owner().join().now_or_never(), Some(Ok(()))));
+    assert!(matches!(
+        futures::poll!(&mut root),
+        std::task::Poll::Ready(Err(SchedulerError::Stopped))
+    ));
+}
+
+#[tokio::test]
 async fn panicking_after_an_owned_step_stops_the_region_and_its_queue() {
     let region = start(1, 1, 0, 2, 8192);
     let parked = region
@@ -1184,6 +1276,128 @@ async fn a_panicking_reentrant_poll_invalidates_the_owner_even_if_caught() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn selecting_a_region_on_a_worker_does_not_reacquire_the_callers_permit() {
+    let region = start(1, 1, 0, 1, 4096);
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let result = region.owner().try_run(|context| {
+            let context = context.clone();
+            threads.spawn(move || {
+                let _ = send.send(context.with_region(context.route(), || ()));
+            });
+            receive.recv_timeout(Duration::from_secs(5))
+        });
+        assert!(matches!(result.unwrap().unwrap(), Ok(Ok(()))));
+    });
+}
+
+#[tokio::test]
+async fn a_queued_root_cannot_select_a_stopped_ancestor() {
+    use futures::FutureExt;
+
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let session = a.owner().begin(a.route()).await.unwrap();
+    let owner = a.owner().clone();
+    let task = session
+        .context()
+        .with(|| {
+            b.submit_owned(b.route(), 0, move |context| async move {
+                owner.stop();
+                assert!(matches!(owner.join().now_or_never(), Some(Ok(()))));
+                context.with_region(owner.route(), || panic!("entered a stopped owner"))
+            })
+        })
+        .unwrap();
+    assert!(matches!(task.await, Err(SchedulerError::Stopped)));
+}
+
+#[tokio::test]
+async fn a_caught_panic_stops_the_region_selected_for_a_partial_update() {
+    use pumpkin_scheduler::RegionContext;
+
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    a.run(0, |_| async {
+        let a = &a;
+        b.run(0, |context| async move {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                context.with_region(a.route(), || {
+                    let selected = RegionContext::current().unwrap();
+                    a.step_in(&selected, None, |state, _| *state = 42).unwrap();
+                    panic!("interrupted after the first write");
+                })
+            }));
+            assert!(result.is_err());
+            assert!(!a.owner().is_active());
+            assert_eq!(RegionContext::current().unwrap().route(), context.route());
+            Ok(())
+        })
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(b.owner().is_active());
+}
+
+#[tokio::test]
+async fn queued_work_can_reenter_a_live_ancestor_after_its_submitter_returns() {
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let c = start(3, 1, 0, 1, 4096);
+    let target = a.owner().clone();
+    let submitter = b.route();
+
+    a.run(0, |_| async {
+        let task = b
+            .run(0, |_| async {
+                c.submit_owned(c.route(), 0, move |context| async move {
+                    assert!(!context.contains_route(submitter));
+                    target.run(target.route(), |_| async { Ok(()) }).await
+                })
+            })
+            .await?;
+        task.await
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.owner().completed_operations(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_borrowed_wait_removes_its_dependency_and_keeps_the_result() {
+    use futures::FutureExt;
+
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 4096);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let second = b.owner().begin(b.route()).await.unwrap();
+    let mut task = b.submit_owned(b.route(), 0, |_| async { Ok(42) }).unwrap();
+    let reverse = || {
+        second
+            .context()
+            .scope(a.owner().begin(a.route()))
+            .now_or_never()
+    };
+    first
+        .context()
+        .scope(async {
+            tokio::select! {
+                biased;
+                _ = &mut task => panic!("the target is still reserved"),
+                () = async {
+                    assert!(matches!(reverse(), Some(Err(SchedulerError::RegionDependencyCycle { .. }))));
+                } => {}
+            }
+        })
+        .await;
+
+    assert!(reverse().is_none());
+    drop(second);
+    assert_eq!(task.await.unwrap(), 42);
 }
 
 #[tokio::test]
@@ -1339,6 +1553,35 @@ async fn a_caught_synchronous_callback_panic_invalidates_its_session() {
 }
 
 #[tokio::test]
+async fn a_cpu_job_cannot_join_an_ancestor_retained_through_a_queued_root() {
+    use futures::FutureExt;
+    use pumpkin_scheduler::{CpuExecutor, CpuWorkClass};
+
+    let a = start(1, 1, 0, 1, 4096);
+    let b = start(2, 1, 0, 1, 8192);
+    let first = a.owner().begin(a.route()).await.unwrap();
+    let worker = b.owner().clone();
+    let task = first
+        .context()
+        .with(|| {
+            b.submit_owned(b.route(), 0, move |_| async move {
+                let executor = CpuExecutor::shared(CpuWorkClass::Simulation)?;
+                worker
+                    .run_on(worker.route(), &executor, move |_| {
+                        a.owner().stop();
+                        Ok(a.owner().join().now_or_never())
+                    })
+                    .await
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Some(Err(SchedulerError::RegionDependencyCycle { .. }))
+    ));
+}
+
+#[tokio::test]
 async fn a_callback_cannot_wait_for_an_ancestor_it_retains() {
     let a = start(1, 1, 0, 1, 4096);
     let b = start(2, 1, 0, 2, 8192);
@@ -1353,6 +1596,14 @@ async fn a_callback_cannot_wait_for_an_ancestor_it_retains() {
                         let mut idle = std::pin::pin!(a.owner().wait_until_idle());
                         assert!(matches!(
                             futures::poll!(&mut idle),
+                            std::task::Poll::Ready(Err(
+                                SchedulerError::RegionDependencyCycle { .. }
+                            ))
+                        ));
+                        a.owner().stop();
+                        let mut join = std::pin::pin!(a.owner().join());
+                        assert!(matches!(
+                            futures::poll!(&mut join),
                             std::task::Poll::Ready(Err(
                                 SchedulerError::RegionDependencyCycle { .. }
                             ))

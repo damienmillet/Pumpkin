@@ -44,6 +44,8 @@ pub use region::{
     RegionRoute, RegionScheduler, RegionSession,
 };
 pub use scheduler::{SchedulerConfig, SchedulerService, SchedulerSnapshot, SchedulerState};
-pub use task::{SchedulerTaskId, TaskContext, TaskFuture, TaskHandle, TaskRequest, TaskWork};
+pub use task::{
+    SchedulerTaskId, TaskCompletion, TaskContext, TaskFuture, TaskHandle, TaskRequest, TaskWork,
+};
 
 pub use world::WorldScheduler;

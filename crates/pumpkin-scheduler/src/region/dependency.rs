@@ -73,25 +73,8 @@ impl RegionDependency {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         waits.retain(|edge| edge.identity.strong_count() != 0 && edge.session.strong_count() != 0);
-        let mut pending = vec![target.clone()];
-        let mut visited = Vec::new();
-        while let Some(owner) = pending.pop() {
-            if let Some(source) = held.get(&owner.as_ptr()) {
-                return Err(SchedulerError::RegionDependencyCycle {
-                    from: source.inner.route.id,
-                    to: id,
-                });
-            }
-            if visited.iter().any(|seen| Weak::ptr_eq(seen, &owner)) {
-                continue;
-            }
-            for edge in waits
-                .iter()
-                .filter(|edge| Weak::ptr_eq(&edge.source, &owner))
-            {
-                pending.push(edge.target.clone());
-            }
-            visited.push(owner);
+        if let Some(from) = cycle_source(waits.iter(), target, &held) {
+            return Err(SchedulerError::RegionDependencyCycle { from, to: id });
         }
         let identity = Arc::new(());
         for source in held.into_values() {
@@ -106,6 +89,37 @@ impl RegionDependency {
     }
 }
 
+fn cycle_source<'a>(
+    waits: impl Iterator<Item = &'a WaitEdge>,
+    target: &Weak<()>,
+    held: &HashMap<*const (), &RegionContext>,
+) -> Option<RegionDomainId> {
+    let target = target.as_ptr();
+    if let Some(source) = held.get(&target) {
+        return Some(source.inner.route.id);
+    }
+    // Weak references in the locked wait list keep these addresses unique
+    // for the duration of the search, even if a reservation ends meanwhile.
+    let mut outgoing = HashMap::<_, Vec<_>>::with_capacity(waits.size_hint().0);
+    for edge in waits {
+        outgoing
+            .entry(edge.source.as_ptr())
+            .or_default()
+            .push(edge.target.as_ptr());
+    }
+    let mut pending = outgoing.remove(&target)?;
+    while let Some(owner) = pending.pop() {
+        if let Some(source) = held.get(&owner) {
+            return Some(source.inner.route.id);
+        }
+        // Consume each list once even when several paths reach this owner.
+        if let Some(next) = outgoing.remove(&owner) {
+            pending.extend(next);
+        }
+    }
+    None
+}
+
 impl Drop for RegionDependency {
     fn drop(&mut self) {
         let identity = Arc::downgrade(&self.0);
@@ -114,6 +128,46 @@ impl Drop for RegionDependency {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|edge| !Weak::ptr_eq(&edge.identity, &identity));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cycle_detection_scans_the_wait_list_once_for_a_chain() -> Result<(), SchedulerError> {
+    use std::cell::Cell;
+
+    let owners: Vec<_> = (0..33)
+        .map(|id| {
+            RegionOwner::new(
+                crate::RegionRoute {
+                    id: RegionDomainId::new(id),
+                    generation: 1,
+                },
+                (),
+            )
+        })
+        .collect();
+    let sessions =
+        futures::future::try_join_all(owners.iter().map(|owner| owner.begin(owner.route())))
+            .await?;
+    let _dependencies = sessions
+        .iter()
+        .zip(&owners[1..])
+        .map(|(session, next)| RegionDependency::new(&session.context(), next))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let last = sessions[owners.len() - 1].context();
+    let held = HashMap::from([(last.inner.owner.as_ptr(), &last)]);
+    let waits = REGION_WAITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scans = Cell::new(0);
+    let edges = waits.iter().inspect(|_| scans.set(scans.get() + 1));
+    let from = cycle_source(edges, &Arc::downgrade(&owners[0].identity), &held);
+    let edge_count = waits.len();
+    drop(waits);
+    assert_eq!(from, Some(last.route().id));
+    assert_eq!(scans.get(), edge_count);
+    Ok(())
 }
 
 struct TaskWait {
@@ -199,6 +253,7 @@ impl Drop for PendingRegionTask {
 
 /// Only a pending handle creates a wait. It may be awaited by a different
 /// operation than the one that submitted the job.
+#[derive(Clone)]
 pub struct RegionWait(Arc<TaskWait>);
 
 impl RegionWait {
