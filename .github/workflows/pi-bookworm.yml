@@ -2,8 +2,9 @@ name: Build for Raspberry Pi OS Bookworm
 
 on:
   workflow_dispatch:
-  push:
-    branches: [master]
+  schedule:
+    # every day at 05:17 UTC
+    - cron: "17 5 * * *"
 
 concurrency:
   group: pi-bookworm
@@ -14,6 +15,9 @@ env:
   # Fat LTO OOMs small runners
   CARGO_PROFILE_RELEASE_LTO: thin
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: pumpkin-ARM64-Bookworm
@@ -22,26 +26,49 @@ jobs:
     container:
       # glibc 2.36, same as Raspberry Pi OS Bookworm
       image: debian:bookworm
+    env:
+      UPSTREAM: Pumpkin-MC/Pumpkin
     steps:
       - name: Install build deps
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config
-      - uses: actions/checkout@v7
+          apt-get install -y --no-install-recommends git curl ca-certificates build-essential pkg-config jq
+      - name: Resolve latest upstream release and skip if already built
+        id: rel
+        run: |
+          TAG=$(curl -fsSL "https://api.github.com/repos/$UPSTREAM/releases/latest" | jq -r .tag_name)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          EXISTS=$(curl -fsSL "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -r .tag_name)
+          if [ "$EXISTS" = "$TAG" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already built, nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "New upstream release $TAG detected, building."
+          fi
+      - name: Checkout upstream release tag
+        if: steps.rel.outputs.skip == 'false'
+        uses: actions/checkout@v7
         with:
+          repository: Pumpkin-MC/Pumpkin
+          ref: ${{ steps.rel.outputs.tag }}
           submodules: recursive
       - name: Install Rust
+        if: steps.rel.outputs.skip == 'false'
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build release
+        if: steps.rel.outputs.skip == 'false'
         run: cargo build --release
-      - name: Prepare artifact
+      - name: Create release with binary
+        if: steps.rel.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rel.outputs.tag }}
         run: |
           mkdir -p dist
           cp target/release/pumpkin dist/pumpkin-ARM64-Linux-Bookworm
-      - uses: actions/upload-artifact@v7
-        with:
-          name: pumpkin-ARM64-Linux-Bookworm
-          compression-level: 9
-          path: dist/pumpkin-ARM64-Linux-Bookworm
+          RELEASE_ID=$(curl -fsSL -X POST             -H "Authorization: Bearer $GH_TOKEN"             -H "Accept: application/vnd.github+json"             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases"             -d "{"tag_name": "$TAG", "name": "Pumpkin $TAG (ARM64, Raspberry Pi OS Bookworm)", "body": "Automated build of upstream release $TAG for Raspberry Pi OS Bookworm (glibc 2.36)."}" | jq -r .id)
+          echo "Created release id $RELEASE_ID for tag $TAG"
+          curl -fsSL -X POST             -H "Authorization: Bearer $GH_TOKEN"             -H "Content-Type: application/octet-stream"             --data-binary @dist/pumpkin-ARM64-Linux-Bookworm             "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=pumpkin-ARM64-Linux-Bookworm"
